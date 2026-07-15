@@ -22,6 +22,8 @@
 
 > **Non-technical summary:** Data Integration tools help connect different software systems so that data flows reliably from one place to another — like transferring records between a database and a reporting dashboard.
 
+
+- Testing that this will automatically push to Git.
 ---
 
 ## Environment Setup
