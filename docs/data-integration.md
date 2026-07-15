@@ -123,6 +123,7 @@ data-integration --log-level debug
 | `2` | Invalid arguments |
 | `3` | Authentication / permission failure |
 
+| Random command line argument | _(added 2026-07-15)_ |
 ---
 
 ## Access Permissions & Roles
