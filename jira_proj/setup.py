@@ -70,23 +70,26 @@ def read_profile(path: Path) -> str:
         return path.read_text(encoding="utf-8")
     return ""
 
-def build_block(base_url: str, email: str, token: str, alias_path: str) -> str:
-    return (
-        f"{_BLOCK_START}\n"
-        f"export JIRA_BASE_URL=\"{base_url}\"\n"
-        f"export JIRA_EMAIL=\"{email}\"\n"
-        f"export JIRA_API_TOKEN=\"{token}\"\n"
-        f"alias ticket=\"python3 {alias_path}\"\n"
-        f"{_BLOCK_END}\n"
-    )
+def build_block(base_url: str, email: str, token: str, alias_path: str, gh_token: str = "") -> str:
+    lines = [
+        f"{_BLOCK_START}\n",
+        f"export JIRA_BASE_URL=\"{base_url}\"\n",
+        f"export JIRA_EMAIL=\"{email}\"\n",
+        f"export JIRA_API_TOKEN=\"{token}\"\n",
+    ]
+    if gh_token:
+        lines.append(f"export GITHUB_TOKEN=\"{gh_token}\"\n")
+    lines.append(f"alias ticket=\"python3 {alias_path}\"\n")
+    lines.append(f"{_BLOCK_END}\n")
+    return "".join(lines)
 
-def update_profile(path: Path, base_url: str, email: str, token: str, alias_path: str) -> bool:
+def update_profile(path: Path, base_url: str, email: str, token: str, alias_path: str, gh_token: str = "") -> bool:
     """
     Insert or replace the managed block in the shell profile.
     Returns True if the file was modified, False if unchanged.
     """
     content  = read_profile(path)
-    new_block = build_block(base_url, email, token, alias_path)
+    new_block = build_block(base_url, email, token, alias_path, gh_token)
 
     # Replace existing block if present
     pattern = re.compile(
@@ -176,10 +179,26 @@ def main() -> None:
         sys.exit(1)
     print(green(f"\n  ✓ Token accepted ({mask(token)})\n"))
 
-    # ── Step 5: ticket alias path ─────────────────────────────────────────────
+    # ── Step 5: GITHUB_TOKEN (optional) ──────────────────────────────────────
     print()
     divider()
-    print(bold("  Step 5 of 5 — ticket alias"))
+    print(bold("  Step 5 of 6 — GitHub Enterprise token") + muted("  (optional)"))
+    divider()
+    print("  Required for " + cyan("ticket git-to-jira") + " and " + cyan("ticket bulk-git-to-jira") + ".")
+    print("  Generate a token at: " + cyan("https://github.ibm.com/settings/tokens"))
+    print(muted("  Press Enter to skip if you don't use those commands.\n"))
+
+    current_gh_token = os.environ.get("GITHUB_TOKEN", "")
+    gh_token = prompt("GITHUB_TOKEN", default=current_gh_token, secret=True)
+    if gh_token:
+        print(green(f"\n  ✓ GitHub token accepted ({mask(gh_token)})\n"))
+    else:
+        print(muted("\n  Skipped — GITHUB_TOKEN will not be set.\n"))
+
+    # ── Step 6: ticket alias path ─────────────────────────────────────────────
+    print()
+    divider()
+    print(bold("  Step 6 of 6 — ticket alias"))
     divider()
 
     script_path = Path(__file__).parent.resolve() / "jira.py"
@@ -195,10 +214,12 @@ def main() -> None:
     divider()
     print(bold("  Preview — block to be written to shell profile"))
     divider()
-    block = build_block(base_url, email, token, alias_path)
+    block = build_block(base_url, email, token, alias_path, gh_token)
+    secrets = [s for s in (token, gh_token) if s]
     for line in block.splitlines():
-        # Mask the token in the preview
-        display = line.replace(token, mask(token)) if token in line else line
+        display = line
+        for s in secrets:
+            display = display.replace(s, mask(s))
         print(green(f"  + {display}"))
     print()
     print(muted(f"  File: {profile_path}"))
@@ -208,7 +229,7 @@ def main() -> None:
         sys.exit(0)
 
     # ── Write ─────────────────────────────────────────────────────────────────
-    modified = update_profile(profile_path, base_url, email, token, alias_path)
+    modified = update_profile(profile_path, base_url, email, token, alias_path, gh_token)
 
     print()
     divider()

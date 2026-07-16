@@ -284,13 +284,150 @@ prints an error and re-prompts.
 
 ---
 
+### `ticket git-convert`
+
+Import an issue from `https://github.ibm.com/DataStage/tracker` directly into
+Jira. The issue's title and body are fetched automatically and pre-filled as the
+Jira summary and description. A backlink to the original GHE issue is appended
+to the description.
+
+```
+ticket git-convert
+```
+
+**What it asks:**
+
+1. How to select the GHE issue — by **issue number** or by **assignee search**
+2. Jira project key
+3. Issue type (fetched live from Jira)
+4. Summary — press Enter to accept the GHE title, or type a replacement
+5. Description — press Enter to use the GHE body, or type `edit` to replace it
+6. Assignee, Priority, Due date (all optional, press Enter to skip)
+
+The command then shows a pre-submission preview and asks for confirmation.
+
+**Example — by issue number:**
+
+```
+  Select mode (1 or 2):
+    1.  Enter an issue number
+    2.  Search by assignee
+  ▶ Select mode (1 or 2): 1
+  ▶ Issue number: 42
+
+  Title:  Fix null pointer in login handler
+  Labels: bug, P1
+  URL:    https://github.ibm.com/DataStage/tracker/issues/42
+
+  ▶ Project key (e.g. PROJ): PROJ
+
+  ────────────────────────────────────────────────────
+  Issue to be created
+  ────────────────────────────────────────────────────
+  Source       https://github.ibm.com/DataStage/tracker/issues/42
+  Project      PROJ
+  Type         Bug
+  Summary      Fix null pointer in login handler
+
+  ? Create this issue? [y/N]: y
+
+  ✓ Created: PROJ-101
+  https://yourcompany.atlassian.net/browse/PROJ-101
+```
+
+**Example — by assignee:**
+
+```
+  ▶ Select mode (1 or 2): 2
+  ▶ GitHub username (login) to search by assignee: jsmith
+
+    1.  #38  Add retry logic to pipeline connector  [enhancement]
+    2.  #42  Fix null pointer in login handler  [bug, P1]
+    3.  #51  Update docs for new config format
+
+  ▶ Select issue (1–3): 2
+```
+
+**Authentication:**
+
+`github.ibm.com` requires a personal access token. Set `GITHUB_TOKEN` before
+running the command:
+
+```bash
+export GITHUB_TOKEN=ghp_yourtoken
+```
+
+---
+
+### `ticket bulk-convert`
+
+Import multiple issues from `https://github.ibm.com/DataStage/tracker` into
+Jira in one session. Jira settings (project, issue type, assignee, priority, due
+date) are chosen once and applied uniformly to every issue. A preview table is
+shown before any issues are created.
+
+```
+ticket bulk-convert
+```
+
+**What it asks:**
+
+1. How to select the GHE issues:
+   - **By number** — enter a comma-separated list (e.g. `42, 43, 44`); each is fetched individually
+   - **By assignee** — search by GitHub username, then pick from a numbered list (`0` = all)
+2. Jira project key and issue type (fetched live, chosen once for all)
+3. Assignee, Priority, Due date (all optional, applied to every issue)
+4. A preview table listing all issues to be created
+5. A single confirmation prompt before anything is written
+
+Each issue is created independently; a failure on one does not stop the rest.
+The final summary shows which issues were created and which (if any) failed.
+
+**Example:**
+
+```
+  ▶ Select mode (1 or 2): 2
+  ▶ GitHub username (login): jsmith
+
+    1.  #38  Add retry logic to pipeline connector  [enhancement]
+    2.  #42  Fix null pointer in login handler  [bug, P1]
+    3.  #51  Update docs for new config format
+
+  ▶ Select issues — comma-separated, or 0 for all: 0
+
+  ✓ 3 issue(s) selected.
+
+  ▶ Project key: PROJ
+  ▶ Select issue type: 1  (Bug)
+
+  #GHE    Summary                                               Type        Priority
+  ──────────────────────────────────────────────────────────────────────────────────
+  38      Add retry logic to pipeline connector                 Bug         —
+  42      Fix null pointer in login handler                     Bug         —
+  51      Update docs for new config format                     Bug         —
+
+  Project: PROJ   Type: Bug
+
+  ? Create 3 Jira issue(s)? [y/N]: y
+
+  ✓ #38 → PROJ-102  https://yourcompany.atlassian.net/browse/PROJ-102
+  ✓ #42 → PROJ-103  https://yourcompany.atlassian.net/browse/PROJ-103
+  ✓ #51 → PROJ-104  https://yourcompany.atlassian.net/browse/PROJ-104
+
+  ✓ 3 issue(s) created.
+```
+
+---
+
 ## Quick reference
 
 ```bash
-ticket view           # look up or browse issues
-ticket update         # edit fields / add a comment
-ticket create         # create a new issue
-ticket bulk-update    # update multiple issues with per-issue changes
-ticket bulk-create    # create multiple issues interactively or from CSV
-ticket --help         # show usage
+ticket view                # look up or browse issues
+ticket update              # edit fields / add a comment
+ticket create              # create a new issue
+ticket bulk-update         # update multiple issues with per-issue changes
+ticket bulk-create         # create multiple issues interactively or from CSV
+ticket git-convert         # import a GHE tracker issue as a new Jira issue
+ticket bulk-convert        # import multiple GHE tracker issues as Jira issues
+ticket --help              # show usage
 ```

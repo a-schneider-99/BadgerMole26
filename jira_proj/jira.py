@@ -3,14 +3,18 @@
 jira.py — Interactive Jira CLI for viewing, updating, and creating issues.
 
 Usage (with shell alias `ticket`):
-    ticket view      # look up an issue or browse/filter
-    ticket update    # edit fields and/or add a comment
-    ticket create    # create a new issue
+    ticket view            # look up an issue or browse/filter
+    ticket update          # edit fields and/or add a comment
+    ticket create          # create a new issue
+    ticket git-convert     # import a GHE tracker issue as a new Jira issue
 
 Required environment variables:
     JIRA_BASE_URL    e.g. https://yourcompany.atlassian.net
     JIRA_EMAIL       your Atlassian account email
     JIRA_API_TOKEN   your Jira API token (generated at id.atlassian.com)
+
+Optional environment variables:
+    GITHUB_TOKEN     Personal access token for private GitHub repos
 """
 
 import base64
@@ -828,6 +832,914 @@ def cmd_create(client: JiraClient, base_url: str) -> None:
     divider()
     print()
 
+# ── git-convert command ───────────────────────────────────────────────────────
+
+_GHE_BASE  = "https://github.ibm.com"
+_GHE_OWNER = "DataStage"
+_GHE_REPO  = "tracker"
+
+
+import getpass as _getpass
+
+
+def _load_github_token_from_profile() -> str:
+    """Read GITHUB_TOKEN from the managed shell-profile block, if present.
+    Sets os.environ["GITHUB_TOKEN"] as a side-effect so subsequent calls
+    to os.environ.get() see it without re-reading the file.
+    Returns the token string, or "" if not found.
+    """
+    import re as _re2
+
+    profile = _detect_shell_profile()
+    if not profile.exists():
+        return ""
+    content = profile.read_text(encoding="utf-8")
+    start_idx = content.find(_PROFILE_BLOCK_START)
+    end_idx   = content.find(_PROFILE_BLOCK_END, start_idx + 1) if start_idx != -1 else -1
+    if start_idx == -1 or end_idx == -1:
+        return ""
+    block = content[start_idx:end_idx + len(_PROFILE_BLOCK_END)]
+    m = _re2.search(r'^export GITHUB_TOKEN="?([^"\n]+)"?', block, _re2.MULTILINE)
+    if m:
+        token = m.group(1).strip()
+        os.environ["GITHUB_TOKEN"] = token
+        return token
+    return ""
+
+
+def _ghe_headers() -> dict:
+    """Build headers for the GitHub Enterprise REST API."""
+    headers = {"Accept": "application/vnd.github+json"}
+    token = os.environ.get("GITHUB_TOKEN", "") or _load_github_token_from_profile()
+    if token:
+        # GitHub Enterprise Server requires the 'token' scheme, not 'Bearer'
+        headers["Authorization"] = f"token {token}"
+    return headers
+
+
+# ── GitHub token persistence ──────────────────────────────────────────────────
+
+_PROFILE_BLOCK_START = "# >>> jira-cli setup >>>"
+_PROFILE_BLOCK_END   = "# <<< jira-cli setup <<<"
+_GH_TOKEN_LINE       = 'export GITHUB_TOKEN='
+
+
+def _detect_shell_profile() -> "Path":
+    from pathlib import Path
+    shell = os.environ.get("SHELL", "")
+    home  = Path.home()
+    if "zsh" in shell:
+        return home / ".zshrc"
+    profile = home / ".bash_profile"
+    return profile if profile.exists() else home / ".bashrc"
+
+
+def _save_github_token_to_profile(token: str) -> bool:
+    """Add or update GITHUB_TOKEN inside the managed jira-cli block.
+
+    Returns True if the profile was updated, False if it was left unchanged
+    or if no managed block exists (token is still live in os.environ only).
+    """
+    import re as _re2
+    from pathlib import Path
+
+    profile = _detect_shell_profile()
+    if not profile.exists():
+        return False
+
+    content = profile.read_text(encoding="utf-8")
+
+    # Locate the managed block using plain string search — avoids regex
+    # replacement quirks with special characters in the token value.
+    start_idx = content.find(_PROFILE_BLOCK_START)
+    end_idx   = content.find(_PROFILE_BLOCK_END, start_idx + 1) if start_idx != -1 else -1
+    if start_idx == -1 or end_idx == -1:
+        # No managed block — nothing to update
+        return False
+
+    # Everything between (and including) the sentinel lines
+    block_end_full = end_idx + len(_PROFILE_BLOCK_END)
+    block          = content[start_idx:block_end_full]
+
+    new_line = f'export GITHUB_TOKEN="{token}"\n'
+
+    # Replace an existing GITHUB_TOKEN line inside the block, or insert one
+    # just before the closing sentinel.
+    line_re = _re2.compile(r"^export GITHUB_TOKEN=.*\n?", _re2.MULTILINE)
+    if line_re.search(block):
+        new_block = line_re.sub(new_line, block)
+    else:
+        # Insert before the closing sentinel, ensuring a trailing newline
+        insert_at = block.rfind(_PROFILE_BLOCK_END)
+        new_block = block[:insert_at] + new_line + block[insert_at:]
+
+    if new_block == block:
+        return False
+
+    new_content = content[:start_idx] + new_block + content[block_end_full:]
+    profile.write_text(new_content, encoding="utf-8")
+    return True
+
+
+def _ghe_request(method: str, url: str, **kwargs) -> requests.Response:
+    """Make a GHE API request, prompting for a token on 401 and retrying once."""
+    resp = requests.request(method, url, headers=_ghe_headers(), **kwargs)
+    if resp.status_code == 401:
+        token_was_set = bool(os.environ.get("GITHUB_TOKEN", ""))
+        if token_was_set:
+            print(red(
+                "\n  ✗ GitHub returned 401 — your GITHUB_TOKEN was rejected.\n"
+                "    Check that it is valid and has 'repo' scope on github.ibm.com."
+            ))
+        else:
+            print(yellow(
+                "\n  ⚠ GitHub requires authentication for this repository."
+            ))
+        print()
+        new_token = _getpass.getpass("  ▶ Enter your github.ibm.com personal access token: ")
+        if not new_token.strip():
+            raise RuntimeError("No token provided — cannot reach GitHub.")
+        new_token = new_token.strip()
+        os.environ["GITHUB_TOKEN"] = new_token
+        # Retry once with the new token
+        resp = requests.request(method, url, headers=_ghe_headers(), **kwargs)
+        if resp.status_code == 401:
+            raise RuntimeError(
+                "GitHub returned 401 again — the token you entered was also rejected.\n"
+                "  Check that it is valid and has 'repo' scope on github.ibm.com."
+            )
+        # Token verified — offer to cache it in the shell profile
+        saved = _save_github_token_to_profile(new_token)
+        if saved:
+            profile = _detect_shell_profile()
+            print(green(f"\n  ✓ GITHUB_TOKEN saved to {profile}."))
+            print(muted(f"    Run 'source {profile}' to make it permanent in this terminal."))
+        else:
+            print(muted(
+                "\n  ℹ  Token cached for this session only.\n"
+                "     To persist it, add the following to your shell profile:\n"
+                f"       export GITHUB_TOKEN=\"{new_token}\""
+            ))
+    return resp
+
+
+def _ghe_raise(resp: requests.Response, context: str) -> None:
+    if resp.status_code == 404:
+        raise RuntimeError(f"{context} not found (check your issue number or GITHUB_TOKEN).")
+    if not resp.ok:
+        raise RuntimeError(f"GitHub API error {resp.status_code}: {resp.text[:200]}")
+
+
+def _fetch_tracker_issue(number: int) -> dict:
+    """Fetch a single issue from DataStage/tracker."""
+    url = f"{_GHE_BASE}/api/v3/repos/{_GHE_OWNER}/{_GHE_REPO}/issues/{number}"
+    resp = _ghe_request("GET", url, timeout=15)
+    _ghe_raise(resp, f"Issue #{number}")
+    return resp.json()
+
+
+def _search_tracker_issues_by_assignee(assignee_login: str) -> list[dict]:
+    """Return open issues in DataStage/tracker assigned to *assignee_login*."""
+    url = f"{_GHE_BASE}/api/v3/repos/{_GHE_OWNER}/{_GHE_REPO}/issues"
+    params: dict = {
+        "assignee": assignee_login,
+        "state":    "open",
+        "per_page": 50,
+    }
+    resp = _ghe_request("GET", url, params=params, timeout=15)
+    _ghe_raise(resp, f"Issues assigned to '{assignee_login}'")
+    return resp.json() if isinstance(resp.json(), list) else []
+
+
+def _print_gh_issues_table(issues: list[dict]) -> None:
+    print()
+    for i, iss in enumerate(issues, start=1):
+        number  = iss.get("number", "?")
+        title   = iss.get("title", "")[:60]
+        labels  = ", ".join(lbl["name"] for lbl in iss.get("labels", []))
+        label_s = f"  {muted('[' + labels + ']')}" if labels else ""
+        print(f"    {bold(str(i))}.  #{number}  {title}{label_s}")
+    print()
+
+
+# ── Shared helpers for git-convert and bulk-convert ──────────────────────
+
+def _prompt_jira_project(client: JiraClient) -> tuple[str, dict]:
+    """Prompt for project key and issue type; return (project_key, selected_type)."""
+    while True:
+        project_key = prompt("Project key (e.g. PROJ)").upper()
+        if project_key:
+            break
+        print(red("  ✗ Project key cannot be empty."))
+
+    print(muted("  Fetching issue types…"))
+    meta = client.get(f"/issue/createmeta/{project_key}/issuetypes")
+    issue_types = meta.get("issueTypes", [])
+    if not issue_types:
+        print(red(f"\n  ✗ Project '{project_key}' not found, you lack access, or it has no issue types.\n"))
+        sys.exit(1)
+
+    print()
+    for i, it in enumerate(issue_types, start=1):
+        print(f"    {bold(str(i))}.  {it['name']}")
+    print()
+    while True:
+        raw = prompt(f"Select issue type (1–{len(issue_types)})")
+        if raw.isdigit() and 1 <= int(raw) <= len(issue_types):
+            selected_type = issue_types[int(raw) - 1]
+            print(green(f"  ✓ Issue type: {selected_type['name']}"))
+            return project_key, selected_type
+        print(red(f"  ✗ Please enter a number between 1 and {len(issue_types)}."))
+
+
+def _prompt_jira_optional_fields(
+    client: JiraClient,
+) -> tuple[dict | None, str, dict | None, str | None]:
+    """Prompt for Assignee, Priority, Due date. Returns (assignee_field, assignee_display, priority_field, due_date)."""
+    # Assignee
+    assignee_field: dict | None = None
+    assignee_display: str = ""
+    assignee_query = prompt("Assignee — email/display name, 'me' to self-assign, or Enter to skip")
+    if assignee_query.strip().lower() == "me":
+        myself = client.get("/myself")
+        assignee_field = {"accountId": myself["accountId"]}
+        assignee_display = myself.get("displayName", "me")
+        print(green(f"  ✓ Assignee: {assignee_display}"))
+    elif assignee_query.strip():
+        users_data = client.get("/user/search", params={"query": assignee_query, "maxResults": 10})
+        users = users_data if isinstance(users_data, list) else []
+        if not users:
+            print(yellow("  ⚠ No users found — assignee will be unset."))
+        else:
+            print()
+            for i, u in enumerate(users, start=1):
+                print(f"    {bold(str(i))}.  {u.get('displayName', '?')}  {muted(u.get('emailAddress', ''))}")
+            print()
+            while True:
+                idx = prompt(f"Select assignee (1–{len(users)}), or 0 to skip")
+                if idx == "0":
+                    break
+                if idx.isdigit() and 1 <= int(idx) <= len(users):
+                    selected_user = users[int(idx) - 1]
+                    assignee_field = {"accountId": selected_user["accountId"]}
+                    assignee_display = selected_user.get("displayName", "")
+                    print(green(f"  ✓ Assignee: {assignee_display}"))
+                    break
+                print(red(f"  ✗ Please enter a number between 0 and {len(users)}."))
+
+    # Priority
+    priority_field: dict | None = None
+    priorities = fetch_priorities(client)
+    if priorities:
+        print()
+        print(f"  {bold('▶')} Priority — leave blank to skip, or pick a number:")
+        for i, p in enumerate(priorities, start=1):
+            print(f"    {bold(str(i))}.  {p['name']}")
+        print()
+        raw_p = prompt(f"Select priority (1–{len(priorities)}), or Enter to skip")
+        if raw_p.isdigit() and 1 <= int(raw_p) <= len(priorities):
+            chosen_p = priorities[int(raw_p) - 1]
+            priority_field = {"name": chosen_p["name"]}
+            print(green(f"  ✓ Priority: {chosen_p['name']}"))
+
+    # Due date
+    due_date_val: str | None = None
+    print()
+    while True:
+        raw_date = prompt("Due date (e.g. 'tomorrow', 'next Friday', '2025-12-01'), or Enter to skip")
+        if not raw_date.strip():
+            break
+        parsed_date = parse_due_date(raw_date)
+        if parsed_date:
+            due_date_val = parsed_date
+            print(green(f"  ✓ Due date: {due_date_val}"))
+            break
+
+    return assignee_field, assignee_display, priority_field, due_date_val
+
+
+def _select_gh_issues(single: bool) -> list[dict]:
+    """Prompt the user to select one (single=True) or multiple GHE issues.
+    Returns a list of raw GHE issue dicts."""
+    print(f"    {bold('1')}.  Enter issue number{'s' if not single else ''}")
+    print(f"    {bold('2')}.  Search by assignee")
+    print()
+    while True:
+        mode = prompt("Select mode (1 or 2)")
+        if mode in ("1", "2"):
+            break
+        print(red("  ✗ Please enter 1 or 2."))
+
+    if mode == "1":
+        if single:
+            while True:
+                raw_num = prompt("Issue number")
+                if not raw_num.strip().isdigit():
+                    print(red("  ✗ Please enter a numeric issue number."))
+                    continue
+                number = int(raw_num.strip())
+                print(muted(f"  Fetching #{number}…"))
+                try:
+                    return [_fetch_tracker_issue(number)]
+                except RuntimeError as exc:
+                    print(red(f"  ✗ {exc}"))
+        else:
+            while True:
+                raw = prompt("Issue numbers (comma-separated, e.g. 42, 43, 44)")
+                parts = [p.strip() for p in raw.split(",") if p.strip()]
+                if not parts:
+                    print(red("  ✗ Please enter at least one issue number."))
+                    continue
+                if not all(p.isdigit() for p in parts):
+                    print(red("  ✗ All entries must be numeric issue numbers."))
+                    continue
+                numbers = [int(p) for p in parts]
+                fetched: list[dict] = []
+                for num in numbers:
+                    print(muted(f"  Fetching #{num}…"))
+                    try:
+                        fetched.append(_fetch_tracker_issue(num))
+                    except RuntimeError as exc:
+                        print(red(f"  ✗ #{num}: {exc}"))
+                if fetched:
+                    return fetched
+                print(red("  ✗ No issues could be fetched. Please try again."))
+
+    else:  # assignee search
+        issues: list[dict] = []
+        while not issues:
+            assignee_login = prompt("GitHub username (login) to search by assignee")
+            if not assignee_login.strip():
+                print(red("  ✗ Username cannot be empty."))
+                continue
+            print(muted(f"  Fetching open issues assigned to '{assignee_login}'…"))
+            try:
+                issues = _search_tracker_issues_by_assignee(assignee_login.strip())
+            except RuntimeError as exc:
+                print(red(f"  ✗ {exc}"))
+                continue
+            if not issues:
+                print(yellow(f"  ⚠ No open issues found for '{assignee_login}'. Try a different username."))
+
+        _print_gh_issues_table(issues)
+        if single:
+            while True:
+                raw = prompt(f"Select issue (1–{len(issues)})")
+                if raw.isdigit() and 1 <= int(raw) <= len(issues):
+                    return [issues[int(raw) - 1]]
+                print(red(f"  ✗ Please enter a number between 1 and {len(issues)}."))
+        else:
+            while True:
+                raw = prompt(f"Select issues — comma-separated numbers, or 0 for all (1–{len(issues)})")
+                if raw.strip() == "0":
+                    return issues
+                parts = [p.strip() for p in raw.split(",") if p.strip()]
+                if not parts:
+                    print(red("  ✗ Please enter at least one number."))
+                    continue
+                valid = [p for p in parts if p.isdigit() and 1 <= int(p) <= len(issues)]
+                if len(valid) != len(parts):
+                    print(red(f"  ✗ All numbers must be between 1 and {len(issues)}."))
+                    continue
+                return [issues[int(p) - 1] for p in valid]
+
+    return []  # unreachable, satisfies type checker
+
+
+def _build_jira_fields_from_gh(
+    gh_issue: dict,
+    project_key: str,
+    selected_type: dict,
+    assignee_field: dict | None,
+    priority_field: dict | None,
+    due_date_val: str | None,
+) -> dict:
+    """Build a Jira fields payload from a GHE issue dict and resolved Jira metadata."""
+    gh_number = gh_issue.get("number", 0)
+    gh_url = gh_issue.get("html_url", f"{_GHE_BASE}/{_GHE_OWNER}/{_GHE_REPO}/issues/{gh_number}")
+    gh_body = gh_issue.get("body") or ""
+    summary = gh_issue.get("title", f"GHE #{gh_number}")
+
+    backlink = f"\n\n---\n_Imported from GitHub: {gh_url}_"
+    desc_text = (gh_body + backlink) if gh_body else f"_Imported from GitHub: {gh_url}_"
+
+    fields: dict = {
+        "project":     {"key": project_key},
+        "issuetype":   {"id": selected_type["id"]},
+        "summary":     summary,
+        "description": text_to_adf(desc_text),
+    }
+    if assignee_field:
+        fields["assignee"] = assignee_field
+    if priority_field:
+        fields["priority"] = priority_field
+    if due_date_val:
+        fields["duedate"] = due_date_val
+    return fields
+
+
+def cmd_git_convert(client: JiraClient, base_url: str) -> None:
+    print()
+    print(bold(cyan("  ╔══════════════════════════════════════╗")))
+    print(bold(cyan("  ║    Jira — Import from GHE Tracker    ║")))
+    print(bold(cyan("  ╚══════════════════════════════════════╝")))
+    print(muted(f"  Repository: {_GHE_BASE}/{_GHE_OWNER}/{_GHE_REPO}"))
+
+    # Step 1: Select the GitHub issue
+    print()
+    divider()
+    print(bold("  Step 1 of 4 — Select GitHub issue"))
+    divider()
+    gh_issues = _select_gh_issues(single=True)
+    gh_issue = gh_issues[0]
+
+    gh_title: str  = gh_issue.get("title", "")
+    gh_number: int = gh_issue.get("number", 0)
+    gh_url: str    = gh_issue.get("html_url", f"{_GHE_BASE}/{_GHE_OWNER}/{_GHE_REPO}/issues/{gh_number}")
+    gh_labels: list[str] = [lbl["name"] for lbl in gh_issue.get("labels", [])]
+
+    print()
+    print(f"  {bold('Title:')}  {gh_title}")
+    if gh_labels:
+        print(f"  {bold('Labels:')} {', '.join(gh_labels)}")
+    print(f"  {bold('URL:')}    {cyan(gh_url)}")
+
+    # Step 2: Project + issue type
+    print()
+    divider()
+    print(bold("  Step 2 of 4 — Project & issue type"))
+    divider()
+    print()
+    project_key, selected_type = _prompt_jira_project(client)
+
+    # Step 3: Summary & description (editable, pre-filled from GHE)
+    gh_body: str = gh_issue.get("body") or ""
+    backlink = f"\n\n---\n_Imported from GitHub: {gh_url}_"
+    default_desc = (gh_body + backlink) if gh_body else f"_Imported from GitHub: {gh_url}_"
+
+    print()
+    divider()
+    print(bold("  Step 3 of 4 — Summary & description") + muted("  (pre-filled from GHE issue)"))
+    divider()
+    print()
+    print(muted(f"  GitHub title: {gh_title}"))
+    summary_raw = prompt("Summary (press Enter to use GitHub title)")
+    summary = summary_raw.strip() if summary_raw.strip() else gh_title
+    print(green(f"  ✓ Summary: {summary}"))
+
+    print()
+    print(muted("  GitHub body will be used as description (press Enter to accept, or type 'edit'):"))
+    preview = default_desc[:120] + ("…" if len(default_desc) > 120 else "")
+    print(muted(f"  {preview}"))
+    print()
+    desc_choice = prompt("Press Enter to use GitHub body, or type 'edit' to write a new description")
+    if desc_choice.strip().lower() == "edit":
+        raw_desc = prompt_multiline("Description (blank line to finish)")
+        description_adf = text_to_adf(raw_desc) if raw_desc.strip() else None
+    else:
+        description_adf = text_to_adf(default_desc)
+
+    # Step 4: Optional fields
+    print()
+    divider()
+    print(bold("  Step 4 of 4 — Optional fields") + muted("  (press Enter to skip each one)"))
+    divider()
+    print()
+    assignee_field, assignee_display, priority_field, due_date_val = _prompt_jira_optional_fields(client)
+
+    # Duplicate check
+    print()
+    if not _check_single_duplicate(client, base_url, project_key, summary):
+        print(yellow("\n  ⚠ Aborted. No issue was created."))
+        return
+
+    # Pre-submission summary
+    print()
+    divider()
+    print(bold("  Issue to be created"))
+    divider()
+    print(f"  {'Source':<12} {cyan(gh_url)}")
+    print(f"  {'Project':<12} {cyan(project_key)}")
+    print(f"  {'Type':<12} {selected_type['name']}")
+    print(f"  {'Summary':<12} {summary}")
+    if description_adf:
+        print(f"  {'Description':<12} {default_desc[:80]}{'…' if len(default_desc) > 80 else ''}")
+    if assignee_field:
+        print(f"  {'Assignee':<12} {assignee_display}")
+    if priority_field:
+        print(f"  {'Priority':<12} {priority_field['name']}")
+    if due_date_val:
+        print(f"  {'Due date':<12} {due_date_val}")
+
+    if not confirm("Create this issue?"):
+        print(yellow("\n  ⚠ Aborted. No issue was created."))
+        return
+
+    fields: dict = {
+        "project":   {"key": project_key},
+        "issuetype": {"id": selected_type["id"]},
+        "summary":   summary,
+    }
+    if description_adf:
+        fields["description"] = description_adf
+    if assignee_field:
+        fields["assignee"] = assignee_field
+    if priority_field:
+        fields["priority"] = priority_field
+    if due_date_val:
+        fields["duedate"] = due_date_val
+
+    result = client.post("/issue", {"fields": fields})
+    new_key = result.get("key", "?")
+    issue_url = f"{base_url}/browse/{new_key}"
+
+    print()
+    divider()
+    print(bold(green(f"  ✓ Created: {new_key}")))
+    print(f"  {cyan(issue_url)}")
+    divider()
+    print()
+
+
+# ── Duplicate-summary detection ───────────────────────────────────────────────
+
+def _find_duplicate_summaries(client: JiraClient, project_key: str, summary: str) -> list[dict]:
+    """Search Jira for open issues in *project_key* whose summary fuzzy-matches *summary*.
+    Returns a list of issue dicts with key, summary, assignee, and duedate fields.
+    """
+    # Escape double-quotes inside the summary for JQL
+    escaped = summary.replace('"', '\\"')
+    jql = f'project = "{project_key}" AND summary ~ "{escaped}" ORDER BY updated DESC'
+    try:
+        data = client.post("/search/jql", {
+            "jql":        jql,
+            "maxResults": 10,
+            "fields":     ["summary", "assignee", "duedate", "status"],
+        })
+    except SystemExit:
+        # If the search itself fails (e.g. bad project key) don't abort the whole flow
+        return []
+    return data.get("issues", []) if isinstance(data, dict) else []
+
+
+def _render_duplicate_matches(matches: list[dict], base_url: str) -> None:
+    """Print a formatted table of potential duplicate issues."""
+    col_key  = 12
+    col_sum  = 48
+    col_ass  = 20
+    col_due  = 12
+    print(yellow("  ⚠ Possible duplicate(s) found in this project:"))
+    print()
+    header = (
+        f"  {'Key':<{col_key}}  {'Summary':<{col_sum}}  "
+        f"{'Assignee':<{col_ass}}  {'Due date':<{col_due}}"
+    )
+    print(bold(header))
+    print("  " + "─" * (col_key + col_sum + col_ass + col_due + 8))
+    for issue in matches:
+        key     = issue.get("key", "?")
+        fields  = issue.get("fields", {})
+        sum_txt = fields.get("summary", "")[:col_sum]
+        ass_obj = fields.get("assignee") or {}
+        ass     = ass_obj.get("displayName", "—")[:col_ass]
+        due     = fields.get("duedate") or "—"
+        print(
+            f"  {key:<{col_key}}  {sum_txt:<{col_sum}}  "
+            f"{ass:<{col_ass}}  {due:<{col_due}}"
+        )
+    print()
+
+
+def _check_single_duplicate(
+    client: JiraClient, base_url: str, project_key: str, summary: str
+) -> bool:
+    """Check for duplicates for a single issue. Returns True if the user wants to proceed."""
+    print(muted("  Checking for duplicate summaries in Jira…"))
+    matches = _find_duplicate_summaries(client, project_key, summary)
+    if not matches:
+        return True  # no duplicates — proceed silently
+
+    print()
+    _render_duplicate_matches(matches, base_url)
+    return confirm("Possible duplicate(s) exist. Create this issue anyway?")
+
+
+def _deduplicate_staged(
+    client: JiraClient, base_url: str, staged: list[tuple[dict, dict]]
+) -> list[tuple[dict, dict]]:
+    """Check every staged issue for duplicate summaries and let the user remove issues.
+
+    Returns the (possibly reduced) staged list.
+    """
+    print(muted(f"  Checking {len(staged)} issue(s) for duplicate summaries in Jira…"))
+
+    # Collect matches keyed by position in staged
+    hits: dict[int, list[dict]] = {}  # index → list of matching Jira issues
+    for i, (gh, jf) in enumerate(staged):
+        project_key = jf["project"]["key"]
+        summary     = jf["summary"]
+        matches     = _find_duplicate_summaries(client, project_key, summary)
+        if matches:
+            hits[i] = matches
+
+    if not hits:
+        print(green("  ✓ No duplicate summaries found."))
+        return staged
+
+    # Display all hits
+    print()
+    print(yellow(f"  ⚠ {len(hits)} staged issue(s) have possible duplicates in Jira:"))
+    print()
+    col_idx = 4
+    col_num = 6
+    col_sum = 44
+    print(bold(f"  {'#':<{col_idx}}  {'GHE':<{col_num}}  {'New summary':<{col_sum}}  Existing matches"))
+    print("  " + "─" * 80)
+    for i, (gh, jf) in enumerate(staged):
+        if i not in hits:
+            continue
+        gh_num  = str(gh.get("number", "?"))
+        summary = jf["summary"][:col_sum]
+        print(f"  {i + 1:<{col_idx}}  #{gh_num:<{col_num - 1}}  {summary:<{col_sum}}")
+        for m in hits[i]:
+            mkey    = m.get("key", "?")
+            mfields = m.get("fields", {})
+            mass    = (mfields.get("assignee") or {}).get("displayName", "—")
+            mdue    = mfields.get("duedate") or "—"
+            msum    = mfields.get("summary", "")[:50]
+            print(f"  {'':>{col_idx}}  {'':>{col_num}}    {cyan(mkey)}  {msum}  {muted('assignee: ' + mass + '  due: ' + mdue)}")
+        print()
+
+    # Ask how to proceed
+    print(f"    {bold('a')}.  Proceed with all — create every issue regardless")
+    print(f"    {bold('n')}.  Proceed with none — abort the whole batch")
+    print(f"    {bold('r')}.  Remove specific issues — enter comma-separated numbers from the list above")
+    print()
+    while True:
+        choice = prompt("Choice (a / n / r)").strip().lower()
+        if choice == "a":
+            return staged
+        if choice == "n":
+            print(yellow("\n  ⚠ Aborted. No issues were created."))
+            return []
+        if choice == "r":
+            raw = prompt(f"Enter numbers to remove (e.g. 1, 3) from 1–{len(staged)}")
+            parts = [p.strip() for p in raw.split(",") if p.strip()]
+            to_remove = set()
+            valid = True
+            for p in parts:
+                if p.isdigit() and 1 <= int(p) <= len(staged):
+                    to_remove.add(int(p) - 1)
+                else:
+                    print(red(f"  ✗ '{p}' is not a valid number between 1 and {len(staged)}."))
+                    valid = False
+                    break
+            if not valid:
+                continue
+            kept = [(i, gh, jf) for i, (gh, jf) in enumerate(staged) if i not in to_remove]
+            removed_nums = [str(staged[i][0].get("number", "?")) for i in to_remove]
+            print(yellow(f"  ⚠ Removed GHE #{', #'.join(removed_nums)} from batch."))
+            if not kept:
+                print(yellow("  ⚠ No issues remaining. Nothing to create."))
+                return []
+            return [(gh, jf) for _, gh, jf in kept]
+        print(red("  ✗ Please enter 'a', 'n', or 'r'."))
+
+
+def _print_staged_table(staged: list[tuple[dict, dict]]) -> None:
+    """Print a preview table of (gh_issue, jira_fields) pairs."""
+    col_num  = 6
+    col_sum  = 50
+    col_proj = 8
+    col_type = 12
+    col_pri  = 10
+    header = (
+        f"  {'#GHE':<{col_num}}  {'Summary':<{col_sum}}  "
+        f"{'Project':<{col_proj}}  {'Type':<{col_type}}  {'Priority':<{col_pri}}"
+    )
+    print(bold(header))
+    print("  " + "─" * (col_num + col_sum + col_proj + col_type + col_pri + 12))
+    for gh, jf in staged:
+        gh_num  = str(gh.get("number", "?"))
+        summary = jf["summary"][:col_sum]
+        proj    = jf["project"]["key"][:col_proj]
+        type_n  = jf["issuetype"].get("_name", "")[:col_type]
+        pri_n   = (jf["priority"]["name"] if "priority" in jf else "—")[:col_pri]
+        print(
+            f"  {gh_num:<{col_num}}  {summary:<{col_sum}}  "
+            f"{proj:<{col_proj}}  {type_n:<{col_type}}  {pri_n:<{col_pri}}"
+        )
+    print()
+
+
+def _create_staged_issues(
+    client: JiraClient, base_url: str, staged: list[tuple[dict, dict]]
+) -> None:
+    """POST each staged issue and print per-issue results + a final tally."""
+    created: list[str] = []
+    failed:  list[str] = []
+    for gh, jf in staged:
+        gh_num = gh.get("number", "?")
+        # _name is a display hint we added; strip it before posting
+        fields = {k: v for k, v in jf.items() if k != "issuetype" or True}
+        clean  = {k: v for k, v in jf.items() if not (isinstance(v, dict) and "_name" in v)}
+        # rebuild issuetype without the _name hint
+        clean["issuetype"] = {"id": jf["issuetype"]["id"]}
+        try:
+            result  = client.post("/issue", {"fields": clean})
+            new_key = result.get("key", "?")
+            created.append(new_key)
+            print(green(f"  ✓ #{gh_num} → {new_key}  {base_url}/browse/{new_key}"))
+        except Exception as exc:  # noqa: BLE001
+            failed.append(str(gh_num))
+            print(red(f"  ✗ #{gh_num} failed: {exc}"))
+
+    print()
+    divider()
+    print(bold(green(f"  ✓ {len(created)} issue(s) created.")))
+    if failed:
+        print(yellow(f"  ⚠ {len(failed)} issue(s) failed: #{', #'.join(failed)}"))
+    divider()
+    print()
+
+
+def _bulk_uniform(client: JiraClient, base_url: str, gh_issues: list[dict]) -> None:
+    """Uniform mode: one set of Jira settings applied to every issue."""
+    print()
+    divider()
+    print(bold(f"  Step 2 of 3 — Jira settings") + muted("  (applied to all issues)"))
+    divider()
+    print()
+    project_key, selected_type = _prompt_jira_project(client)
+    print()
+    assignee_field, assignee_display, priority_field, due_date_val = _prompt_jira_optional_fields(client)
+
+    # Build payloads
+    staged: list[tuple[dict, dict]] = []
+    for gh in gh_issues:
+        jf = _build_jira_fields_from_gh(
+            gh, project_key, selected_type, assignee_field, priority_field, due_date_val
+        )
+        # stash display name for the preview table
+        jf["issuetype"]["_name"] = selected_type["name"]
+        staged.append((gh, jf))
+
+    # Duplicate check + preview + confirm
+    print()
+    divider()
+    print(bold("  Step 3 of 3 — Review & confirm"))
+    divider()
+    print()
+    staged = _deduplicate_staged(client, base_url, staged)
+    if not staged:
+        return
+
+    print()
+    _print_staged_table(staged)
+    print(f"  Project: {cyan(project_key)}   Type: {selected_type['name']}", end="")
+    if assignee_field:
+        print(f"   Assignee: {assignee_display}", end="")
+    if due_date_val:
+        print(f"   Due: {due_date_val}", end="")
+    print()
+
+    if not confirm(f"\n  Create {len(staged)} Jira issue(s)?"):
+        print(yellow("\n  ⚠ Aborted. No issues were created."))
+        return
+
+    print()
+    _create_staged_issues(client, base_url, staged)
+
+
+def _bulk_per_issue(client: JiraClient, base_url: str, gh_issues: list[dict]) -> None:
+    """Per-issue mode: full field prompts for every GHE issue before a single confirm."""
+    total = len(gh_issues)
+    staged: list[tuple[dict, dict]] = []
+
+    for idx, gh in enumerate(gh_issues, start=1):
+        gh_num    = gh.get("number", "?")
+        gh_title  = gh.get("title", "")
+        gh_body   = gh.get("body") or ""
+        gh_url    = gh.get("html_url", f"{_GHE_BASE}/{_GHE_OWNER}/{_GHE_REPO}/issues/{gh_num}")
+        gh_labels = [lbl["name"] for lbl in gh.get("labels", [])]
+
+        print()
+        divider()
+        print(bold(f"  Issue {idx} of {total}  —  #{gh_num}"))
+        divider()
+        print(f"  {bold('Title:')}  {gh_title}")
+        if gh_labels:
+            print(f"  {bold('Labels:')} {', '.join(gh_labels)}")
+        print(f"  {bold('URL:')}    {cyan(gh_url)}")
+
+        # Project + issue type
+        print()
+        print(bold("  Project & issue type"))
+        print()
+        project_key, selected_type = _prompt_jira_project(client)
+
+        # Summary (editable)
+        backlink     = f"\n\n---\n_Imported from GitHub: {gh_url}_"
+        default_desc = (gh_body + backlink) if gh_body else f"_Imported from GitHub: {gh_url}_"
+        print()
+        print(muted(f"  GitHub title: {gh_title}"))
+        summary_raw = prompt("Summary (press Enter to use GitHub title)")
+        summary = summary_raw.strip() if summary_raw.strip() else gh_title
+        print(green(f"  ✓ Summary: {summary}"))
+
+        # Description (editable)
+        print()
+        print(muted("  GitHub body will be used as description (press Enter to accept, or type 'edit'):"))
+        print(muted(f"  {default_desc[:120]}{'…' if len(default_desc) > 120 else ''}"))
+        print()
+        desc_choice = prompt("Press Enter to use GitHub body, or type 'edit' to replace")
+        if desc_choice.strip().lower() == "edit":
+            raw_desc = prompt_multiline("Description (blank line to finish)")
+            description_adf = text_to_adf(raw_desc) if raw_desc.strip() else None
+        else:
+            description_adf = text_to_adf(default_desc)
+
+        # Optional fields
+        print()
+        print(bold("  Optional fields") + muted("  (press Enter to skip each one)"))
+        print()
+        assignee_field, assignee_display, priority_field, due_date_val = _prompt_jira_optional_fields(client)
+
+        # Build payload
+        jf: dict = {
+            "project":   {"key": project_key},
+            "issuetype": {"id": selected_type["id"], "_name": selected_type["name"]},
+            "summary":   summary,
+        }
+        if description_adf:
+            jf["description"] = description_adf
+        if assignee_field:
+            jf["assignee"] = assignee_field
+        if priority_field:
+            jf["priority"] = priority_field
+        if due_date_val:
+            jf["duedate"] = due_date_val
+
+        staged.append((gh, jf))
+        print(green(f"\n  ✓ #{gh_num} staged."))
+
+    # Duplicate check + final preview + single confirm
+    print()
+    divider()
+    print(bold(f"  Review & confirm — all {total} issue(s)"))
+    divider()
+    print()
+    staged = _deduplicate_staged(client, base_url, staged)
+    if not staged:
+        return
+
+    print()
+    _print_staged_table(staged)
+
+    if not confirm(f"  Create {len(staged)} Jira issue(s)?"):
+        print(yellow("\n  ⚠ Aborted. No issues were created."))
+        return
+
+    print()
+    _create_staged_issues(client, base_url, staged)
+
+
+def cmd_bulk_convert(client: JiraClient, base_url: str) -> None:
+    print()
+    print(bold(cyan("  ╔══════════════════════════════════════╗")))
+    print(bold(cyan("  ║  Jira — Bulk Import from GHE Tracker ║")))
+    print(bold(cyan("  ╚══════════════════════════════════════╝")))
+    print(muted(f"  Repository: {_GHE_BASE}/{_GHE_OWNER}/{_GHE_REPO}"))
+
+    # Step 1: Select GitHub issues
+    print()
+    divider()
+    print(bold("  Step 1 of 3 — Select GitHub issues"))
+    divider()
+    gh_issues = _select_gh_issues(single=False)
+    print()
+    print(green(f"  ✓ {len(gh_issues)} issue(s) selected."))
+
+    # Choose uniform vs per-issue
+    print()
+    divider()
+    print(bold("  Step 2 of 3 — Import mode"))
+    divider()
+    print(f"    {bold('1')}.  Uniform   — set project, type, assignee, priority and due date once for all issues")
+    print(f"    {bold('2')}.  Per-issue — configure each issue individually before a single final confirm")
+    print()
+    while True:
+        bulk_mode = prompt("Select mode (1 or 2)")
+        if bulk_mode in ("1", "2"):
+            break
+        print(red("  ✗ Please enter 1 or 2."))
+
+    if bulk_mode == "1":
+        _bulk_uniform(client, base_url, gh_issues)
+    else:
+        _bulk_per_issue(client, base_url, gh_issues)
+
+
 # ── bulk-create command ───────────────────────────────────────────────────────
 
 _CSV_FIELDS = {"project_key", "issue_type", "summary", "description", "assignee", "priority", "due_date"}
@@ -1484,16 +2396,21 @@ USAGE = f"""
   {bold('Usage:')}  ticket <command>
 
   {bold('Commands:')}
-    {cyan('view')}           Look up an issue by key or browse/filter a project
-    {cyan('update')}         Edit fields and/or add a comment to an issue
-    {cyan('create')}         Create a new issue
-    {cyan('bulk-update')}    Update multiple issues, with per-issue change sets
-    {cyan('bulk-create')}    Create multiple issues interactively or from a CSV file
+    {cyan('view')}              Look up an issue by key or browse/filter a project
+    {cyan('update')}            Edit fields and/or add a comment to an issue
+    {cyan('create')}            Create a new issue
+    {cyan('bulk-update')}       Update multiple issues, with per-issue change sets
+    {cyan('bulk-create')}       Create multiple issues interactively or from a CSV file
+    {cyan('git-convert')}       Import a GHE tracker issue as a new Jira issue
+    {cyan('bulk-convert')}       Import multiple GHE tracker issues as Jira issues
 
   {bold('Required env vars:')}
     JIRA_BASE_URL    e.g. https://yourcompany.atlassian.net
     JIRA_EMAIL       your Atlassian account email
     JIRA_API_TOKEN   your Jira API token
+
+  {bold('Optional env vars:')}
+    GITHUB_TOKEN     Personal access token for github.ibm.com
 """
 
 def main() -> None:
@@ -1502,7 +2419,7 @@ def main() -> None:
         sys.exit(0)
 
     command = sys.argv[1].lower()
-    if command not in ("view", "update", "create", "bulk-update", "bulk-create"):
+    if command not in ("view", "update", "create", "bulk-update", "bulk-create", "git-convert", "bulk-convert"):
         print(red(f"\n  ✗ Unknown command: '{command}'"))
         print(USAGE)
         sys.exit(1)
@@ -1520,6 +2437,10 @@ def main() -> None:
         cmd_bulk_update(client)
     elif command == "bulk-create":
         cmd_bulk_create(client, base_url)
+    elif command == "git-convert":
+        cmd_git_to_jira(client, base_url)
+    elif command == "bulk-convert":
+        cmd_bulk_convert(client, base_url)
 
 
 if __name__ == "__main__":
