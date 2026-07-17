@@ -70,7 +70,16 @@ def read_profile(path: Path) -> str:
         return path.read_text(encoding="utf-8")
     return ""
 
-def build_block(base_url: str, email: str, token: str, alias_path: str, gh_token: str = "") -> str:
+def build_block(
+    base_url: str,
+    email: str,
+    token: str,
+    alias_path: str,
+    gh_token: str = "",
+    watsonx_api_key: str = "",
+    watsonx_project_id: str = "",
+    watsonx_url: str = "",
+) -> str:
     lines = [
         f"{_BLOCK_START}\n",
         f"export JIRA_BASE_URL=\"{base_url}\"\n",
@@ -79,17 +88,36 @@ def build_block(base_url: str, email: str, token: str, alias_path: str, gh_token
     ]
     if gh_token:
         lines.append(f"export GITHUB_TOKEN=\"{gh_token}\"\n")
+    if watsonx_api_key:
+        lines.append(f"export WATSONX_API_KEY=\"{watsonx_api_key}\"\n")
+    if watsonx_project_id:
+        lines.append(f"export WATSONX_PROJECT_ID=\"{watsonx_project_id}\"\n")
+    if watsonx_url:
+        lines.append(f"export WATSONX_URL=\"{watsonx_url}\"\n")
     lines.append(f"alias ticket=\"python3 {alias_path}\"\n")
     lines.append(f"{_BLOCK_END}\n")
     return "".join(lines)
 
-def update_profile(path: Path, base_url: str, email: str, token: str, alias_path: str, gh_token: str = "") -> bool:
+def update_profile(
+    path: Path,
+    base_url: str,
+    email: str,
+    token: str,
+    alias_path: str,
+    gh_token: str = "",
+    watsonx_api_key: str = "",
+    watsonx_project_id: str = "",
+    watsonx_url: str = "",
+) -> bool:
     """
     Insert or replace the managed block in the shell profile.
     Returns True if the file was modified, False if unchanged.
     """
-    content  = read_profile(path)
-    new_block = build_block(base_url, email, token, alias_path, gh_token)
+    content   = read_profile(path)
+    new_block = build_block(
+        base_url, email, token, alias_path, gh_token,
+        watsonx_api_key, watsonx_project_id, watsonx_url,
+    )
 
     # Replace existing block if present
     pattern = re.compile(
@@ -100,7 +128,7 @@ def update_profile(path: Path, base_url: str, email: str, token: str, alias_path
         new_content = pattern.sub(new_block, content)
     else:
         # Append with a leading blank line for readability
-        sep = "\n" if content and not content.endswith("\n\n") else ""
+        sep         = "\n" if content and not content.endswith("\n\n") else ""
         new_content = content + sep + new_block
 
     if new_content == content:
@@ -117,7 +145,7 @@ def main() -> None:
     print(bold(cyan("  ║       Jira CLI — Setup Script        ║")))
     print(bold(cyan("  ╚══════════════════════════════════════╝")))
     print()
-    print("  This script will set up the three required environment variables")
+    print("  This script will set up the required environment variables")
     print("  and the " + cyan("ticket") + " alias in your shell profile.")
     print()
 
@@ -125,7 +153,7 @@ def main() -> None:
 
     # ── Step 1: Confirm profile path ─────────────────────────────────────────
     divider()
-    print(bold("  Step 1 of 5 — Shell profile"))
+    print(bold("  Step 1 of 7 — Shell profile"))
     divider()
     print(f"  Detected profile: {cyan(str(profile_path))}\n")
 
@@ -136,7 +164,7 @@ def main() -> None:
     # ── Step 2: JIRA_BASE_URL ─────────────────────────────────────────────────
     print()
     divider()
-    print(bold("  Step 2 of 5 — Jira base URL"))
+    print(bold("  Step 2 of 7 — Jira base URL"))
     divider()
     print("  The root URL of your Atlassian Cloud instance.")
     print(muted("  Example: https://yourcompany.atlassian.net\n"))
@@ -152,7 +180,7 @@ def main() -> None:
     # ── Step 3: JIRA_EMAIL ────────────────────────────────────────────────────
     print()
     divider()
-    print(bold("  Step 3 of 5 — Atlassian account email"))
+    print(bold("  Step 3 of 7 — Atlassian account email"))
     divider()
     print("  The email address you use to log in to Atlassian.\n")
 
@@ -167,7 +195,7 @@ def main() -> None:
     # ── Step 4: JIRA_API_TOKEN ────────────────────────────────────────────────
     print()
     divider()
-    print(bold("  Step 4 of 5 — Jira API token"))
+    print(bold("  Step 4 of 7 — Jira API token"))
     divider()
     print("  Generate a token at: " + cyan("https://id.atlassian.com") + " → Security → API tokens")
     print(muted("  The token will be stored in your shell profile — keep it private.\n"))
@@ -182,9 +210,9 @@ def main() -> None:
     # ── Step 5: GITHUB_TOKEN (optional) ──────────────────────────────────────
     print()
     divider()
-    print(bold("  Step 5 of 6 — GitHub Enterprise token") + muted("  (optional)"))
+    print(bold("  Step 5 of 7 — GitHub Enterprise token") + muted("  (optional)"))
     divider()
-    print("  Required for " + cyan("ticket git-to-jira") + " and " + cyan("ticket bulk-git-to-jira") + ".")
+    print("  Required for " + cyan("ticket git-convert") + " and " + cyan("ticket bulk-git-convert") + ".")
     print("  Generate a token at: " + cyan("https://github.ibm.com/settings/tokens"))
     print(muted("  Press Enter to skip if you don't use those commands.\n"))
 
@@ -195,17 +223,51 @@ def main() -> None:
     else:
         print(muted("\n  Skipped — GITHUB_TOKEN will not be set.\n"))
 
-    # ── Step 6: ticket alias path ─────────────────────────────────────────────
+    # ── Step 6: watsonx.ai credentials (optional) ────────────────────────────
     print()
     divider()
-    print(bold("  Step 6 of 6 — ticket alias"))
+    print(bold("  Step 6 of 7 — watsonx.ai credentials") + muted("  (optional)"))
+    divider()
+    print("  Enables AI-assisted sync (" + cyan("ticket sync") + ") and smarter cross-linking.")
+    print("  Get an API key at: " + cyan("https://cloud.ibm.com/iam/apikeys"))
+    print("  Find your project ID in your watsonx.ai project settings.")
+    print(muted("  Press Enter to skip — the tool works without these.\n"))
+
+    current_wx_key = os.environ.get("WATSONX_API_KEY", "")
+    watsonx_api_key = prompt("WATSONX_API_KEY", default=current_wx_key, secret=True)
+    if watsonx_api_key:
+        print(green(f"\n  ✓ watsonx.ai API key accepted ({mask(watsonx_api_key)})\n"))
+    else:
+        print(muted("\n  Skipped — WATSONX_API_KEY will not be set.\n"))
+
+    watsonx_project_id = ""
+    watsonx_url        = ""
+    if watsonx_api_key:
+        current_wx_proj = os.environ.get("WATSONX_PROJECT_ID", "")
+        watsonx_project_id = prompt("WATSONX_PROJECT_ID", default=current_wx_proj)
+        if watsonx_project_id:
+            print(green(f"\n  ✓ watsonx.ai project ID: {watsonx_project_id}\n"))
+        else:
+            print(muted("\n  Skipped — WATSONX_PROJECT_ID will not be set.\n"))
+
+        current_wx_url = os.environ.get("WATSONX_URL", "")
+        watsonx_url = prompt(
+            "WATSONX_URL",
+            default=current_wx_url or "https://us-south.ml.cloud.ibm.com",
+        )
+        print(green(f"\n  ✓ watsonx.ai URL: {watsonx_url}\n"))
+
+    # ── Step 7: ticket alias path ─────────────────────────────────────────────
+    print()
+    divider()
+    print(bold("  Step 7 of 7 — ticket alias"))
     divider()
 
     script_path = Path(__file__).parent.resolve() / "jira.py"
     print("  The alias points to the jira.py script in this directory.")
     print(f"  Detected path: {cyan(str(script_path))}\n")
 
-    raw_alias = prompt("Path to jira.py", default=str(script_path))
+    raw_alias  = prompt("Path to jira.py", default=str(script_path))
     alias_path = str(Path(raw_alias).expanduser().resolve())
     print(green(f"\n  ✓ Alias: ticket → python3 {alias_path}\n"))
 
@@ -214,8 +276,11 @@ def main() -> None:
     divider()
     print(bold("  Preview — block to be written to shell profile"))
     divider()
-    block = build_block(base_url, email, token, alias_path, gh_token)
-    secrets = [s for s in (token, gh_token) if s]
+    block   = build_block(
+        base_url, email, token, alias_path, gh_token,
+        watsonx_api_key, watsonx_project_id, watsonx_url,
+    )
+    secrets = [s for s in (token, gh_token, watsonx_api_key) if s]
     for line in block.splitlines():
         display = line
         for s in secrets:
@@ -229,7 +294,10 @@ def main() -> None:
         sys.exit(0)
 
     # ── Write ─────────────────────────────────────────────────────────────────
-    modified = update_profile(profile_path, base_url, email, token, alias_path, gh_token)
+    modified = update_profile(
+        profile_path, base_url, email, token, alias_path, gh_token,
+        watsonx_api_key, watsonx_project_id, watsonx_url,
+    )
 
     print()
     divider()
@@ -243,9 +311,11 @@ def main() -> None:
     print(f"    {cyan(f'source {profile_path}')}")
     print()
     print("  Then use:")
-    print(f"    {cyan('ticket view')}      look up or browse issues")
-    print(f"    {cyan('ticket update')}    edit fields / add a comment")
-    print(f"    {cyan('ticket create')}    create a new issue")
+    print(f"    {cyan('ticket view')}        look up or browse issues")
+    print(f"    {cyan('ticket update')}      edit fields / add a comment")
+    print(f"    {cyan('ticket create')}      create a new issue")
+    print(f"    {cyan('ticket git-convert')} import a GHE issue as Jira")
+    print(f"    {cyan('ticket sync')}        sync a linked Jira↔GHE pair")
     print()
 
 
