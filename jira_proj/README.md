@@ -431,3 +431,23 @@ ticket git-convert         # import a GHE tracker issue as a new Jira issue
 ticket bulk-convert        # import multiple GHE tracker issues as Jira issues
 ticket --help              # show usage
 ```
+
+---
+
+## Running the tests
+
+Tests require a virtual environment so that the dev dependencies (pytest) are
+kept separate from the global Python used by the `ticket` alias.
+
+```bash
+python3 -m venv venv
+source venv/bin/activate
+pip install -r jira_proj/requirements.txt -r jira_proj/dev-requirements.txt
+pytest jira_proj/tests/
+```
+
+To regenerate `dev-requirements.txt` after editing `dev-requirements.in`:
+
+```bash
+pip-compile jira_proj/dev-requirements.in -o jira_proj/dev-requirements.txt
+```
